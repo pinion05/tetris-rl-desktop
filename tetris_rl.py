@@ -26,6 +26,9 @@ DISCOUNT_FACTOR = 0.9
 EPSILON_START = 0.2
 EPSILON_MIN = 0.05
 EPSILON_DECAY = 0.98
+REWARD_SCALE = 100.0
+GAME_OVER_PENALTY = -5.0
+LINE_SCORES = [0, 100, 300, 500, 800]
 
 # 테트리스 7종 블록의 모양과 색상을 정의한다(1이 실제 블록 셀).
 PIECES = [
@@ -105,7 +108,6 @@ COLORS: Dict[int, Tuple[int, int, int]] = {
 WEIGHTS_FILENAME = "weights.json"
 DEFAULT_WEIGHTS: Dict[str, float] = {
     "height": -0.510066,
-    "lines": 0.760666,
     "holes": -0.35663,
     "bumpiness": -0.184483,
 }
@@ -300,22 +302,19 @@ def get_bumpiness(heights: List[int]) -> int:
     return bumpiness
 
 
-def extract_features(board: List[List[int]], lines_cleared: int = 0) -> Dict[str, float]:
+def extract_features(board: List[List[int]]) -> Dict[str, float]:
     # 보드에서 휴리스틱 특성을 추출해 선형 가치함수 입력으로 사용한다.
     heights = get_column_heights(board)
     return {
         "height": float(sum(heights)),
-        "lines": float(lines_cleared),
         "holes": float(get_holes(board)),
         "bumpiness": float(get_bumpiness(heights)),
     }
 
 
-def evaluate_board(
-    board: List[List[int]], lines_cleared: int, weights: Dict[str, float]
-) -> float:
+def evaluate_board(board: List[List[int]], weights: Dict[str, float]) -> float:
     # 현재 보드의 특성과 가중치를 곱해 선형 가치함수를 계산한다.
-    features = extract_features(board, lines_cleared)
+    features = extract_features(board)
     return sum(weights[key] * value for key, value in features.items())
 
 
@@ -340,6 +339,7 @@ def find_best_move(
     piece: dict,
     weights: Dict[str, float],
     epsilon: float = 0.0,
+    level: int = 1,
 ) -> Optional[dict]:
     # 가능한 모든 회전과 위치를 탐색해 가치가 높은 수를 고르되 확률적으로 탐험한다.
     candidates: List[dict] = []
@@ -354,7 +354,10 @@ def find_best_move(
                 continue
             new_board = place_shape(board, shape, piece, {"x": x, "y": y})
             cleared_board, lines = clear_lines(new_board)
-            score = evaluate_board(cleared_board, lines, weights)
+            score_gain = LINE_SCORES[lines] * level
+            reward = score_gain / REWARD_SCALE
+            next_value = evaluate_board(cleared_board, weights)
+            score = reward + DISCOUNT_FACTOR * next_value
             candidates.append({"rotation": rotation, "x": x, "score": score})
 
     if not candidates:
@@ -378,14 +381,15 @@ def spawn_piece(state: GameState, weights: Dict[str, float], epsilon: float) -> 
             update_weights(
                 weights,
                 state.pending_features,
-                reward=-1.0,
+                reward=GAME_OVER_PENALTY,
                 next_value=0.0,
                 learning_rate=LEARNING_RATE,
                 discount=DISCOUNT_FACTOR,
             )
         state.game_over = True
         return
-    best_move = find_best_move(state.board, new_piece, weights, epsilon)
+    best_move = find_best_move(state.board, new_piece, weights, epsilon, state.level)
+    state.move_queue = None
     if best_move:
         state.move_queue = {
             "rotations": best_move["rotation"],
@@ -409,12 +413,18 @@ def step_game(state: GameState, weights: Dict[str, float]) -> None:
         target_x = state.move_queue["target_x"]
 
         if rotations > 0:
-            test_shape = new_piece["shape"]
-            for _ in range(rotations):
-                test_shape = rotate_piece(test_shape)
+            test_shape = rotate_n(new_piece["shape"], rotations)
             if is_valid_position(state.board, test_shape, new_pos):
                 new_piece = {**new_piece, "shape": test_shape}
-            state.move_queue["rotations"] = 0
+                state.move_queue["rotations"] = 0
+            else:
+                for kick in (-1, 1, -2, 2):
+                    kicked_pos = {"x": new_pos["x"] + kick, "y": new_pos["y"]}
+                    if is_valid_position(state.board, test_shape, kicked_pos):
+                        new_piece = {**new_piece, "shape": test_shape}
+                        new_pos = kicked_pos
+                        state.move_queue["rotations"] = 0
+                        break
 
         if new_pos["x"] < target_x:
             if is_valid_position(
@@ -431,7 +441,7 @@ def step_game(state: GameState, weights: Dict[str, float]) -> None:
             ):
                 new_pos["x"] -= 1
 
-        if new_pos["x"] == target_x:
+        if new_pos["x"] == target_x and state.move_queue["rotations"] == 0:
             state.move_queue = None
 
     next_pos = {"x": new_pos["x"], "y": new_pos["y"] + 1}
@@ -442,11 +452,10 @@ def step_game(state: GameState, weights: Dict[str, float]) -> None:
 
     new_board = place_shape(state.board, new_piece["shape"], new_piece, new_pos)
     cleared_board, lines_cleared = clear_lines(new_board)
-    line_scores = [0, 100, 300, 500, 800]
-    score_gain = line_scores[lines_cleared] * state.level
+    score_gain = LINE_SCORES[lines_cleared] * state.level
 
-    reward = float(lines_cleared)
-    next_value = evaluate_board(cleared_board, 0, weights)
+    reward = score_gain / REWARD_SCALE
+    next_value = evaluate_board(cleared_board, weights)
     if state.pending_features:
         update_weights(
             weights,
@@ -457,6 +466,7 @@ def step_game(state: GameState, weights: Dict[str, float]) -> None:
             DISCOUNT_FACTOR,
         )
     state.pending_features = None
+    state.move_queue = None
 
     state.board = cleared_board
     state.current_piece = None
@@ -629,16 +639,12 @@ def run():
         nonlocal high_record
         stats = compute_generation_stats(states)
         high_record = max(high_record, stats["max_score"])
-        line1 = (
-            f"Gen: {generation}  Speed: {speed_ms}ms  Run: {'Yes' if is_running else 'No'}"
-        )
-        line2 = (
-            "Avg: {avg}  Max: {max}  High: {high}  Eps: {eps:.2f}".format(
-                avg=stats["avg_score"],
-                max=stats["max_score"],
-                high=high_record,
-                eps=epsilon,
-            )
+        line1 = f"Gen: {generation}  Speed: {speed_ms}ms  Run: {'Yes' if is_running else 'No'}"
+        line2 = "Avg: {avg}  Max: {max}  High: {high}  Eps: {eps:.2f}".format(
+            avg=stats["avg_score"],
+            max=stats["max_score"],
+            high=high_record,
+            eps=epsilon,
         )
         screen.blit(font.render(line1, True, (220, 220, 230)), (GRID_PADDING, 8))
         screen.blit(small_font.render(line2, True, (200, 200, 210)), (GRID_PADDING, 24))
